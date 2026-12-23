@@ -1,147 +1,78 @@
 app-id: io.github.sigmasd.VirtAudio
-runtime: org.freedesktop.Platform
-runtime-version: '26.08'
-sdk: org.freedesktop.Sdk
+
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.node24
+
 command: virtaudio
+
 finish-args:
-  # Display
+  # display
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
-  # Audio access
-  - --socket=pulseaudio
-  # Network access for local server and WebSocket connections
-  - --share=network
-  # Needed for mesa
   - --device=dri
-  # Allow writing audio to virtual microphones (need to create the virtual_mics directory on the host for pulseaudio to work correctly)
+  # the page phones open, and the socket their sound comes through
+  - --share=network
+  # the microphones are the sound server's (pactl)
+  - --socket=pulseaudio
+  # and it reads them from pipes, outside the sandbox: they have to be at the same path for both
   - --filesystem=xdg-run/virtual_mics:create
-cleanup:
-  - /include
-  - /lib/pkgconfig
-  - /lib/*.la
-  - /share/man
+
 modules:
-  # needed for libinput
-  - name: libevdev
-    buildsystem: meson
-    config-opts:
-      - -Dtests=disabled
-      - -Ddocumentation=disabled
-    cleanup:
-      - /bin
-    sources:
-      - type: archive
-        url: https://www.freedesktop.org/software/libevdev/libevdev-1.14.0.tar.xz
-        sha256: 5a0966c7110648665983848bad696c7acba614a2160d2865d535397101007332
-        x-checker-data:
-          type: anitya
-          project-id: 20540
-          stable-only: true
-          url-template: https://www.freedesktop.org/software/libevdev/libevdev-$version.tar.xz
-
-  # needed for libinput
-  - name: mtdev
-    buildsystem: autotools
-    config-opts:
-      - --disable-static
-    cleanup:
-      - /bin
-    sources:
-      - type: archive
-        url: https://bitmath.org/code/mtdev/mtdev-1.1.7.tar.bz2
-        sha256: a107adad2101fecac54ac7f9f0e0a0dd155d954193da55c2340c97f2ff1d814e
-        x-checker-data:
-          type: anitya
-          project-id: 8868
-          stable-only: true
-          url-template: https://bitmath.org/code/mtdev/mtdev-$version.tar.bz2
-      # Upstream uses an outdated version of the config.guess/config.sub script,
-      # so we override it here to fix aarch64 builds.
-      - type: shell
-        commands:
-          - cp -p /usr/share/automake-*/config.{sub,guess} config-aux/
-
-  # needed for slint
-  - name: libinput
-    buildsystem: meson
-    config-opts:
-      - --libexec=lib
-      - -Dlibwacom=false
-      - -Ddebug-gui=false
-      - -Dtests=false
-      - -Ddocumentation=false
-      - -Dzshcompletiondir=no
-    cleanup:
-      - /bin
-      - /etc
-      - /lib/libinput
-      - /lib/udev
-      - /share/libinput
-    sources:
-      # From git: the checksums of GitLab's generated archives are not stable
-      - type: git
-        url: https://gitlab.freedesktop.org/libinput/libinput.git
-        tag: 1.33.1
-        commit: 74f1325624e7437df548821a3754b58c5e9d243d
-        x-checker-data:
-          type: anitya
-          project-id: 5781
-          stable-only: true
-          tag-template: $version
-
   - name: virtaudio
     buildsystem: simple
     build-options:
+      append-path: /usr/lib/sdk/node24/bin
+      # node and koffi ship ready-made: nothing to split debug symbols from
+      strip: false
+      no-debuginfo: true
       env:
-        DENO_DIR: deno_dir
-        DENORT_BIN: denort
+        XDG_CACHE_HOME: /run/build/virtaudio/flatpak-node/cache
+        # the pnpm below, not one fetched to match package.json
+        pnpm_config_pm_on_fail: ignore
+        CI: 'true'
     build-commands:
-      # Compile App
-      - mv vendor src/
-      - ./deno compile --vendor --no-check --output virtaudio-bin --cached-only --allow-all
-        --include ./src/gui.slint --include ./src/client.html ./src/gui.ts
-
-      # Install metadata
-      - install -D distro/io.github.sigmasd.VirtAudio.desktop -t /app/share/applications/
-      - install -D distro/io.github.sigmasd.VirtAudio.metainfo.xml -t /app/share/metainfo/
-      - install -D distro/io.github.sigmasd.VirtAudio.svg -t /app/share/icons/hicolor/scalable/apps/
-
-      - install -D ./virtaudio-bin /app/bin/virtaudio
-    cleanup:
-      - /app/deno_dir
-
+      - chmod +x pnpm-bin/pnpm
+      - pnpm-bin/pnpm install --offline --frozen-lockfile --trust-lockfile
+      # the phone's page, then the app, bundled with what it uses
+      - node_modules/.bin/vp build
+      - node_modules/.bin/vp pack
+      - mkdir -p /app/lib/virtaudio/node_modules/@koromix
+      - cp -r --parents app/ui/dist dist/app package.json LICENSE /app/lib/virtaudio/
+      # koffi (GTK is called through it) finds its library beside itself; its C++ stays out (not all of src: it has
+      # JavaScript it loads)
+      - cp -rL node_modules/koffi /app/lib/virtaudio/node_modules/
+      - rm -r /app/lib/virtaudio/node_modules/koffi/{doc,vendor,src/koffi/src/abi}
+      - find /app/lib/virtaudio/node_modules/koffi/src -name '*.cc' -o -name '*.hh' -o -name '*.inc' | xargs rm
+      - cp -rL node_modules/.pnpm/@koromix+koffi-linux-*/node_modules/@koromix/koffi-linux-* /app/lib/virtaudio/node_modules/@koromix/
+      - install -Dm755 /usr/lib/sdk/node24/bin/node -t /app/lib/virtaudio/bin/
+      # koffi still loads
+      - cd /app/lib/virtaudio && bin/node -e 'require("koffi").load("libgtk-4.so.1")'
+      - install -Dm755 virtaudio.sh /app/bin/virtaudio
+      - install -Dm644 distro/${FLATPAK_ID}.desktop -t /app/share/applications/
+      - install -Dm644 distro/${FLATPAK_ID}.svg -t /app/share/icons/hicolor/scalable/apps/
+      - install -Dm644 distro/${FLATPAK_ID}.metainfo.xml -t /app/share/metainfo/
     sources:
-      # A quick fix
-      - type: file
-        url: https://raw.githubusercontent.com/sigmaSd/virtAudio/9ff2b9f61b7f2af93d0126cc650222f18f7276bb/LICENSE
-        sha256: 22146bd402d2e8b61b2adb1499166951436d80e89e06b8a0c1e49339d9ce531f
-
-      - deno-sources.json
-      # app
+      - type: git
+        url: https://github.com/sigmaSd/virtAudio.git
+        tag: 0.1.0
+        commit: 36267ee33f0e6a4fad6085075c5f685a4f2d551e
+      # everything pnpm-lock.yaml names (flatpak-node-generator)
+      - generated-sources.json
       - type: archive
-        # url: https://github.com/sigmaSd/virtaudio/archive/refs/heads/master.tar.gz
-        url: https://github.com/sigmaSd/virtaudio/archive/refs/tags/0.0.20.tar.gz
-        sha256: e048eb7f47aae05c50e371bffa0a70a916bf12c7bb2461e160cf2bc3f5e9911f
-
-      # deno
+        url: https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.30.1.tgz
+        sha256: a380c12cb70d0f40b1e632ca1d19d9c1be6b95bfa885df284e11b3e04c9eeeef
+        dest: pnpm-bin
+        only-arches: [x86_64]
       - type: archive
-        url: https://github.com/denoland/deno/releases/download/v2.3.1/deno-x86_64-unknown-linux-gnu.zip
-        sha256: b2920265e633215959b09a32b67f46c93362842bbfd27c96e8acc2d24b66f563
-        only-arches:
-          - x86_64
-      - type: archive
-        url: https://github.com/denoland/deno/releases/download/v2.3.1/denort-x86_64-unknown-linux-gnu.zip
-        sha256: 611c72c6e3de743c3f04eeb5f43cfb94dee7a232c7142d63f1967478bd220d11
-        only-arches:
-          - x86_64
-      - type: archive
-        url: https://github.com/denoland/deno/releases/download/v2.3.1/deno-aarch64-unknown-linux-gnu.zip
-        sha256: 3771ede34037694591846166f6211e7a8ab5cd77a1e7143e637d4457e8708dc7
-        only-arches:
-          - aarch64
-      - type: archive
-        url: https://github.com/denoland/deno/releases/download/v2.3.1/denort-aarch64-unknown-linux-gnu.zip
-        sha256: bec92b837f50d0330a532a53fcbcf8383eed3d5e4575d893cca59c50d4724c1f
-        only-arches:
-          - aarch64
+        url: https://registry.npmjs.org/@pnpm/exe.linux-arm64/-/exe.linux-arm64-12.30.1.tgz
+        sha256: 97778eb737c7425ee4a3637d9e83ab9b1631cfd471efd68debd3fef686fac200
+        dest: pnpm-bin
+        only-arches: [aarch64]
+      - type: script
+        dest-filename: virtaudio.sh
+        commands:
+          - exec /app/lib/virtaudio/bin/node /app/lib/virtaudio/dist/app/virtaudio.mjs "$@"
